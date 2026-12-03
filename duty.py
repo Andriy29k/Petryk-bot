@@ -10,12 +10,12 @@ Callbacks (prefix "du"):
   du:del:<id>              ask to delete;  du:delok:<id> — confirmed
   du:noop                  inert calendar cells
 """
-import calendar
 from datetime import date, datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 
-from common import BTN_BACK, BTN_DUTY, db, enter_section, keyboard, notify, now, router
+from common import BTN_BACK, BTN_DUTY, WEEKDAYS, db, enter_section, keyboard, notify, now, router
+from common import calendar_markup as month_calendar
 
 SECTION = "duty"
 BTN_ADD = "➕ Додати чергування"
@@ -24,9 +24,6 @@ MENU = keyboard([[BTN_ADD, BTN_LIST], [BTN_BACK]])
 
 SHIFT_HOUR = 10
 REMIND_BEFORE = timedelta(minutes=30)
-WEEKDAYS = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
-MONTHS = ["Січень", "Лютий", "Березень", "Квітень", "Травень", "Червень", "Липень",
-          "Серпень", "Вересень", "Жовтень", "Листопад", "Грудень"]
 
 
 def shift_time(d: date) -> str:
@@ -48,34 +45,15 @@ def who(d) -> str:
 
 
 # --- calendar ---
-NOOP = InlineKeyboardButton(" ", callback_data="du:noop")
-
-
 def calendar_markup(stage: str, year: int, month: int, start: date | None = None):
     """Month grid. For the end date (stage "e") only days after `start` are clickable."""
-    prev_m = date(year, month, 1) - timedelta(days=1)
-    next_m = date(year, month, 28) + timedelta(days=5)
-    rows = [[
-        InlineKeyboardButton("«", callback_data=f"du:cal:{stage}:{prev_m:%Y%m}"),
-        InlineKeyboardButton(f"{MONTHS[month - 1]} {year}", callback_data="du:noop"),
-        InlineKeyboardButton("»", callback_data=f"du:cal:{stage}:{next_m:%Y%m}"),
-    ], [InlineKeyboardButton(w, callback_data="du:noop") for w in WEEKDAYS]]
-    today = now().date()
-    for week in calendar.monthcalendar(year, month):
-        row = []
-        for day in week:
-            if not day:
-                row.append(NOOP)
-                continue
-            d = date(year, month, day)
-            if stage == "e" and start and d <= start:
-                text = f"[{day}]" if d == start else "·"
-                row.append(InlineKeyboardButton(text, callback_data="du:noop"))
-                continue
-            text = f"•{day}" if d == today else str(day)
-            row.append(InlineKeyboardButton(text, callback_data=f"du:day:{stage}:{d:%Y%m%d}"))
-        rows.append(row)
-    return InlineKeyboardMarkup(rows)
+    def disabled(d):
+        if stage == "e" and start and d <= start:
+            return f"[{d.day}]" if d == start else "·"
+        return None
+
+    return month_calendar(year, month, nav=f"du:cal:{stage}", pick=f"du:day:{stage}", noop="du:noop",
+                          today=now().date(), disabled=disabled)
 
 
 # --- views ---

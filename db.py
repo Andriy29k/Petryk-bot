@@ -5,7 +5,7 @@ the shopping list and duties, and never see other households' data.
 """
 import sqlite3
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS households (
@@ -65,6 +65,38 @@ CREATE TABLE IF NOT EXISTS duties (
     start_notified  INTEGER NOT NULL DEFAULT 0,
     end_notified    INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS todos (
+    id            INTEGER PRIMARY KEY,
+    household_id  INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+    owner_id      INTEGER,          -- personal task of this user; NULL = shared with the household
+    text          TEXT NOT NULL,
+    due_at        TEXT,             -- 'YYYY-MM-DD' (date only) or 'YYYY-MM-DDTHH:MM:SS'; NULL = no due
+    remind_at     TEXT,             -- next reminder; NULL = none pending
+    created_by    INTEGER NOT NULL,
+    created_at    TEXT NOT NULL,
+    done          INTEGER NOT NULL DEFAULT 0,
+    done_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_todos_household ON todos(household_id);
+CREATE TABLE IF NOT EXISTS household_settings (
+    household_id  INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+    key           TEXT NOT NULL,
+    value         TEXT NOT NULL,
+    PRIMARY KEY (household_id, key)
+);
+CREATE TABLE IF NOT EXISTS birthdays (
+    id            INTEGER PRIMARY KEY,
+    household_id  INTEGER NOT NULL REFERENCES households(id) ON DELETE CASCADE,
+    name          TEXT NOT NULL,
+    month         INTEGER NOT NULL,
+    day           INTEGER NOT NULL,
+    year          INTEGER,          -- NULL = unknown (no age shown)
+    created_by    INTEGER NOT NULL,
+    created_at    TEXT NOT NULL,
+    morning_sent  TEXT,             -- YYYY-MM-DD of the last morning / evening reminder
+    evening_sent  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_birthdays_date ON birthdays(month, day);
 """
 
 
@@ -112,6 +144,32 @@ class DB:
             "SELECT * FROM users WHERE household_id = ? ORDER BY is_admin DESC, name",
             (household_id,),
         ).fetchall()
+
+    def households(self):
+        return self.conn.execute("SELECT * FROM households ORDER BY id").fetchall()
+
+    def all_users(self):
+        """Every user with their household name, grouped by household."""
+        return self.conn.execute(
+            "SELECT u.*, h.name AS household_name FROM users u JOIN households h ON h.id = u.household_id "
+            "ORDER BY h.id, u.is_admin DESC, u.name"
+        ).fetchall()
+
+    def delete_user(self, tg_id: int) -> bool:
+        """Remove a user and their unused invites. A household left without members is removed
+        together with all its data. Returns True if the household was removed."""
+        user = self.user(tg_id)
+        if not user:
+            return False
+        hid = user["household_id"]
+        with self.conn:
+            self.conn.execute("DELETE FROM users WHERE tg_id = ?", (tg_id,))
+            self.conn.execute("DELETE FROM invites WHERE created_by = ? AND used_by IS NULL", (tg_id,))
+            self.conn.execute("DELETE FROM todos WHERE owner_id = ?", (tg_id,))
+            left = self.conn.execute("SELECT COUNT(*) FROM users WHERE household_id = ?", (hid,)).fetchone()[0]
+            if left == 0:
+                self.conn.execute("DELETE FROM households WHERE id = ?", (hid,))
+        return left == 0
 
     # --- meters ---
     def add_meter(self, household_id: int, kind: str, label: str, zones: int = 1,
@@ -275,6 +333,121 @@ class DB:
         column = {"start": "start_notified", "end": "end_notified"}[which]
         self.conn.execute(f"UPDATE duties SET {column} = 1 WHERE id = ?", (duty_id,))
         self.conn.commit()
+
+    # --- household settings (key/value) ---
+    def setting(self, household_id: int, key: str, default: str | None = None) -> str | None:
+        row = self.conn.execute(
+            "SELECT value FROM household_settings WHERE household_id = ? AND key = ?", (household_id, key)
+        ).fetchone()
+        return row["value"] if row else default
+
+    def set_setting(self, household_id: int, key: str, value: str | None):
+        """Store a setting; None removes it."""
+        if value is None:
+            self.conn.execute("DELETE FROM household_settings WHERE household_id = ? AND key = ?",
+                              (household_id, key))
+        else:
+            self.conn.execute(
+                "INSERT INTO household_settings(household_id, key, value) VALUES (?, ?, ?) "
+                "ON CONFLICT(household_id, key) DO UPDATE SET value = excluded.value",
+                (household_id, key, str(value)),
+            )
+        self.conn.commit()
+
+    def households_with_setting(self, key: str) -> list[int]:
+        return [r["household_id"] for r in self.conn.execute(
+            "SELECT household_id FROM household_settings WHERE key = ? ORDER BY household_id", (key,))]
+
+    # --- birthdays ---
+    BIRTHDAY_FIELDS = {"name", "month", "day", "year", "morning_sent", "evening_sent"}
+
+    def add_birthday(self, household_id: int, name: str, month: int, day: int, year: int | None,
+                     created_by: int, now: str) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO birthdays(household_id, name, month, day, year, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (household_id, name, month, day, year, created_by, now),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def birthday(self, birthday_id: int, household_id: int):
+        return self.conn.execute(
+            "SELECT * FROM birthdays WHERE id = ? AND household_id = ?", (birthday_id, household_id)
+        ).fetchone()
+
+    def birthdays(self, household_id: int):
+        return self.conn.execute(
+            "SELECT * FROM birthdays WHERE household_id = ? ORDER BY month, day, name", (household_id,)
+        ).fetchall()
+
+    def birthdays_on(self, month: int, days: list[int]):
+        """Birthdays of all households on these days of the month."""
+        marks = ",".join("?" * len(days))
+        return self.conn.execute(
+            f"SELECT * FROM birthdays WHERE month = ? AND day IN ({marks}) ORDER BY household_id, name",
+            (month, *days),
+        ).fetchall()
+
+    def update_birthday(self, birthday_id: int, **fields):
+        assert fields and set(fields) <= self.BIRTHDAY_FIELDS, fields
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.conn.execute(f"UPDATE birthdays SET {sets} WHERE id = ?", (*fields.values(), birthday_id))
+        self.conn.commit()
+
+    def delete_birthday(self, birthday_id: int):
+        self.conn.execute("DELETE FROM birthdays WHERE id = ?", (birthday_id,))
+        self.conn.commit()
+
+    # --- todos ---
+    # A user sees the shared tasks of their household and their own personal ones.
+    _VISIBLE = "household_id = ? AND (owner_id IS NULL OR owner_id = ?)"
+    TODO_FIELDS = {"text", "due_at", "remind_at", "owner_id", "done", "done_at"}
+
+    def todos(self, household_id: int, tg_id: int):
+        """Open tasks by due (no due last), then done ones."""
+        return self.conn.execute(
+            f"SELECT * FROM todos WHERE {self._VISIBLE} "
+            "ORDER BY done, due_at IS NULL, due_at, id",
+            (household_id, tg_id),
+        ).fetchall()
+
+    def todo(self, todo_id: int, household_id: int, tg_id: int):
+        """The task if this user may see it, else None."""
+        return self.conn.execute(
+            f"SELECT * FROM todos WHERE id = ? AND {self._VISIBLE}", (todo_id, household_id, tg_id)
+        ).fetchone()
+
+    def add_todo(self, household_id: int, owner_id: int | None, text: str, created_by: int, now: str,
+                 due_at: str | None = None, remind_at: str | None = None) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO todos(household_id, owner_id, text, due_at, remind_at, created_by, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (household_id, owner_id, text, due_at, remind_at, created_by, now),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def update_todo(self, todo_id: int, **fields):
+        assert fields and set(fields) <= self.TODO_FIELDS, fields
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.conn.execute(f"UPDATE todos SET {sets} WHERE id = ?", (*fields.values(), todo_id))
+        self.conn.commit()
+
+    def delete_todo(self, todo_id: int):
+        self.conn.execute("DELETE FROM todos WHERE id = ?", (todo_id,))
+        self.conn.commit()
+
+    def clear_done_todos(self, household_id: int, tg_id: int) -> int:
+        cur = self.conn.execute(f"DELETE FROM todos WHERE done = 1 AND {self._VISIBLE}", (household_id, tg_id))
+        self.conn.commit()
+        return cur.rowcount
+
+    def todos_to_remind(self, until: str):
+        return self.conn.execute(
+            "SELECT * FROM todos WHERE done = 0 AND remind_at IS NOT NULL AND remind_at <= ? ORDER BY remind_at",
+            (until,),
+        ).fetchall()
 
     # --- invites ---
     def add_invite(self, code: str, household_id: int | None, created_by: int, expires_at: str):
