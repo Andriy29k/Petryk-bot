@@ -106,3 +106,25 @@ def test_submenu_buttons_only_inside_section():
     assert "Скільки зон" in chat.send(electric.BTN_READ)[0]  # no meter yet -> setup
     chat.send("⬅️ Назад")
     assert "Не зрозумів" in chat.send(electric.BTN_READ)[0]
+
+
+def test_monthly_reminder(monkeypatch):
+    from datetime import datetime
+
+    from fakes import make_context
+
+    chat = setup_two_zone(106, "Нагадування")
+    monkeypatch.setattr(metering, "now", lambda: datetime(2026, 12, 2, 10, 0))
+    ctx = make_context()
+    run(metering.monthly_reminder(ctx))
+    ctx.bot.send_message.assert_not_awaited()
+
+    monkeypatch.setattr(metering, "now", lambda: datetime(2027, 1, 1, 10, 0))
+    run(metering.monthly_reminder(ctx))
+    mine = [c for c in ctx.bot.send_message.call_args_list if c.args[0] == chat.me["tg_id"]]
+    assert len(mine) == 1
+    markup = mine[0].kwargs["reply_markup"]
+    assert [b.callback_data for b in markup.inline_keyboard[0]] == ["mt:read:electric"]
+
+    out = chat.press("mt:read:electric")
+    assert "день" in out[-1]

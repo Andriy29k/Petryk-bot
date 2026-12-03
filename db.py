@@ -132,6 +132,13 @@ class DB:
             (household_id, kind),
         ).fetchall()
 
+    def households_with_meters(self) -> dict[int, set[str]]:
+        """{household_id: {meter kinds}} for households that have any meters."""
+        out: dict[int, set[str]] = {}
+        for r in self.conn.execute("SELECT DISTINCT household_id, kind FROM meters"):
+            out.setdefault(r["household_id"], set()).add(r["kind"])
+        return out
+
     def set_zones(self, meter_id: int, zones: int):
         self.conn.execute("UPDATE meters SET zones = ? WHERE id = ?", (zones, meter_id))
         self.conn.commit()
@@ -193,6 +200,80 @@ class DB:
             "ON CONFLICT(household_id, key) DO UPDATE SET price = excluded.price",
             (household_id, key, price),
         )
+        self.conn.commit()
+
+    # --- shopping list ---
+    def shopping_items(self, household_id: int):
+        """Items to buy first (in order added), then bought ones."""
+        return self.conn.execute(
+            "SELECT * FROM shopping_items WHERE household_id = ? ORDER BY done, id",
+            (household_id,),
+        ).fetchall()
+
+    def add_shopping_items(self, household_id: int, texts: list[str], added_by: int, now: str):
+        with self.conn:
+            self.conn.executemany(
+                "INSERT INTO shopping_items(household_id, text, added_by, created_at) VALUES (?, ?, ?, ?)",
+                [(household_id, t, added_by, now) for t in texts],
+            )
+
+    def toggle_shopping_item(self, household_id: int, item_id: int, now: str) -> bool:
+        cur = self.conn.execute(
+            "UPDATE shopping_items SET done = 1 - done, "
+            "done_at = CASE WHEN done = 0 THEN ? ELSE NULL END "
+            "WHERE id = ? AND household_id = ?",
+            (now, item_id, household_id),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def clear_done_shopping(self, household_id: int) -> int:
+        cur = self.conn.execute(
+            "DELETE FROM shopping_items WHERE household_id = ? AND done = 1", (household_id,)
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    # --- duties ---
+    def add_duty(self, household_id: int, start_at: str, end_at: str, created_by: int) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO duties(household_id, start_at, end_at, created_by) VALUES (?, ?, ?, ?)",
+            (household_id, start_at, end_at, created_by),
+        )
+        self.conn.commit()
+        return cur.lastrowid
+
+    def duty(self, duty_id: int):
+        return self.conn.execute("SELECT * FROM duties WHERE id = ?", (duty_id,)).fetchone()
+
+    def duties(self, household_id: int, ending_after: str):
+        """Current and future duties (end later than the given time), soonest first."""
+        return self.conn.execute(
+            "SELECT * FROM duties WHERE household_id = ? AND end_at > ? ORDER BY start_at",
+            (household_id, ending_after),
+        ).fetchall()
+
+    def overlapping_duty(self, household_id: int, start_at: str, end_at: str):
+        return self.conn.execute(
+            "SELECT * FROM duties WHERE household_id = ? AND start_at < ? AND end_at > ?",
+            (household_id, end_at, start_at),
+        ).fetchone()
+
+    def delete_duty(self, duty_id: int):
+        self.conn.execute("DELETE FROM duties WHERE id = ?", (duty_id,))
+        self.conn.commit()
+
+    def duties_with_pending_reminders(self, until: str):
+        """Duties whose start or end (not yet notified) is at or before `until`."""
+        return self.conn.execute(
+            "SELECT * FROM duties WHERE (start_notified = 0 AND start_at <= ?) "
+            "OR (end_notified = 0 AND end_at <= ?)",
+            (until, until),
+        ).fetchall()
+
+    def mark_duty_notified(self, duty_id: int, which: str):
+        column = {"start": "start_notified", "end": "end_notified"}[which]
+        self.conn.execute(f"UPDATE duties SET {column} = 1 WHERE id = ?", (duty_id,))
         self.conn.commit()
 
     # --- invites ---

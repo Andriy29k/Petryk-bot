@@ -3,6 +3,8 @@
 Sections (electric, water, shopping, duty, access) register their buttons, input states
 and callbacks in `common.router`; this module routes updates to them.
 """
+from datetime import time
+
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -14,14 +16,17 @@ from telegram.ext import (
 )
 
 import access
-import duty  # noqa: F401  (registers handlers)
-import electric  # noqa: F401
+import duty
+import electric  # noqa: F401  (registers handlers)
+import metering
 import shopping  # noqa: F401
 import water  # noqa: F401
 from common import (
     BTN_BACK,
     MAIN_MENU,
+    REMIND_HOUR,
     TOKEN,
+    TZ,
     clear_state,
     current_section,
     enter_section,
@@ -94,6 +99,9 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = get_state(context)
     if state and state["name"] in router.states:
         return await router.states[state["name"]](update, context, me, state)
+    section_text = router.section_texts.get(current_section(context))
+    if section_text:
+        return await section_text(update, context, me)
     await show_main_menu(update, "Не зрозумів. Обери розділ кнопками нижче.")
 
 
@@ -123,6 +131,8 @@ def build_app() -> Application:
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_error_handler(on_error)
+    app.job_queue.run_repeating(duty.tick, interval=60, first=10)
+    app.job_queue.run_daily(metering.monthly_reminder, time(hour=REMIND_HOUR, tzinfo=TZ))
     return app
 
 

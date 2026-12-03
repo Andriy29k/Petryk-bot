@@ -6,10 +6,11 @@ Callbacks use the "mt" prefix:
   mt:undo:<reading_id>  delete the record containing this reading (if it is still the last one)
   mt:keep               cancel the undo
   mt:tariff:<key>       ask for a new tariff price
+  mt:read:<kind>        enter readings of all meters of a kind (from the monthly reminder)
 """
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 
-from common import db, fmt, now_iso, parse_number, router, set_state
+from common import REMIND_DAY, db, fmt, notify, now, now_iso, parse_number, router, set_state
 
 UNIT = {"electric": "кВт·год", "water": "м³"}
 TARIFF_LABELS = {
@@ -251,7 +252,27 @@ async def on_callback(update: Update, context, me, args):
         await q.edit_message_text(
             f"Видалив показник «{m['label']}» від {last['taken_at'][:10]}."
         )
+    elif action == "read" and len(args) > 1 and args[1] in UNIT:
+        ms = db.meters(me["household_id"], args[1])
+        if not ms:
+            return await q.message.reply_text("Лічильників цього типу немає.")
+        await start_reading(q.message, context, [m["id"] for m in ms])
     elif action == "tariff" and len(args) > 1 and args[1] in TARIFF_LABELS:
         keys = context.user_data.get("tariff_keys") or [args[1]]
         set_state(context, "mt.tariff", key=args[1], keys=keys)
         await q.message.reply_text(f"Новий тариф «{TARIFF_LABELS[args[1]]}», грн (напр. 4.32):")
+
+
+# --- monthly reminder ---
+async def monthly_reminder(context):
+    """Runs daily at REMIND_HOUR; on REMIND_DAY asks every household with meters for readings."""
+    if now().day != REMIND_DAY:
+        return
+    for hid, kinds in db.households_with_meters().items():
+        buttons = []
+        if "electric" in kinds:
+            buttons.append(InlineKeyboardButton("⚡ Електроенергія", callback_data="mt:read:electric"))
+        if "water" in kinds:
+            buttons.append(InlineKeyboardButton("💧 Вода", callback_data="mt:read:water"))
+        await notify(context.bot, [m["tg_id"] for m in db.members(hid)],
+                     "📟 Час передати показники лічильників", InlineKeyboardMarkup([buttons]))

@@ -23,6 +23,8 @@ def load_env(path=os.path.join(BASE_DIR, ".env")):
 load_env()
 TOKEN = os.environ.get("BOT_TOKEN", "")
 OWNER_ID = int(os.environ.get("OWNER_ID", "0"))
+# Joined to the owner's household automatically on first contact (no invite needed)
+MEMBER_IDS = {int(x) for x in os.environ.get("MEMBER_IDS", "").split(",") if x.strip()}
 TZ = ZoneInfo(os.environ.get("TZ", "Europe/Kyiv"))
 REMIND_DAY = int(os.environ.get("REMIND_DAY", "1"))
 REMIND_HOUR = int(os.environ.get("REMIND_HOUR", "10"))
@@ -30,6 +32,7 @@ db = DB(os.environ.get("DB_PATH", "assistant.db"))
 
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("apscheduler").setLevel(logging.WARNING)  # "Running job tick" every minute
 log = logging.getLogger("assistant")
 
 
@@ -52,6 +55,15 @@ def parse_number(text: str) -> float | None:
         return float(text.strip().replace(" ", "").replace(",", "."))
     except ValueError:
         return None
+
+
+async def notify(bot, tg_ids, text: str, reply_markup=None):
+    """Send a message to several users; one failing (e.g. blocked the bot) doesn't stop the rest."""
+    for tg_id in tg_ids:
+        try:
+            await bot.send_message(tg_id, text, reply_markup=reply_markup)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Can't notify %s: %s", tg_id, e)
 
 
 # --- keyboards ---
@@ -113,6 +125,16 @@ class Router:
         self.buttons = {}
         self.states = {}
         self.callbacks = {}
+        self.section_texts = {}
+
+    def section_text(self, section: str):
+        """Handler for free text inside a section when no input state is pending."""
+
+        def deco(func):
+            self.section_texts[section] = func
+            return func
+
+        return deco
 
     def button(self, label: str, section: str | None = None):
         def deco(func):

@@ -4,7 +4,7 @@ from datetime import timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, User
 
-from common import BTN_HOME, OWNER_ID, db, log, now, now_iso, router
+from common import BTN_HOME, MEMBER_IDS, OWNER_ID, db, log, notify, now, now_iso, router
 
 INVITE_DAYS = 7
 
@@ -16,17 +16,31 @@ def display_name(user: User) -> str:
 def get_member(user: User | None):
     """Users row for a Telegram user, or None if they have no access.
 
-    The owner (OWNER_ID) is registered automatically with their own household on first contact.
+    The owner (OWNER_ID) and MEMBER_IDS are registered automatically on first contact,
+    all in the owner's household. The stored name follows the Telegram name.
     """
     if user is None:
         return None
     me = db.user(user.id)
-    if me is None and user.id == OWNER_ID:
-        household_id = db.add_household("Мій дім")
-        db.add_user(user.id, household_id, display_name(user), is_admin=True)
-        log.info("Owner %s registered", user.id)
+    if me is None and OWNER_ID and (user.id == OWNER_ID or user.id in MEMBER_IDS):
+        db.add_user(user.id, owner_household_id(), display_name(user), is_admin=user.id == OWNER_ID)
+        log.info("User %s registered from .env", user.id)
+        me = db.user(user.id)
+    elif me is not None and me["name"] != display_name(user):
+        db.rename_user(user.id, display_name(user))
         me = db.user(user.id)
     return me
+
+
+def owner_household_id() -> int:
+    owner = db.user(OWNER_ID)
+    if owner:
+        return owner["household_id"]
+    for m in MEMBER_IDS:  # a member came before the owner
+        u = db.user(m)
+        if u:
+            return u["household_id"]
+    return db.add_household("Мій дім")
 
 
 async def join(update: Update, context, code: str):
@@ -37,9 +51,8 @@ async def join(update: Update, context, code: str):
     if household_id is None:
         return None
     log.info("User %s joined household %s", user.id, household_id)
-    for m in db.members(household_id):
-        if m["tg_id"] != user.id:
-            await context.bot.send_message(m["tg_id"], f"👋 {name} тепер у домі.")
+    others = [m["tg_id"] for m in db.members(household_id) if m["tg_id"] != user.id]
+    await notify(context.bot, others, f"👋 {name} тепер у домі.")
     return db.user(user.id)
 
 

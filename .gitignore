@@ -6,3 +6,5 @@ __pycache__/
 .pytest_cache/
 .venv/
 CLAUDE.md
+run.pid
+bot.log.*

@@ -16,7 +16,7 @@ def make_update(user, text=None, data=None):
     query = None
     if data is not None:
         query = SimpleNamespace(data=data, answer=AsyncMock(), message=message,
-                                edit_message_text=AsyncMock())
+                                edit_message_text=AsyncMock(), edit_message_reply_markup=AsyncMock())
     return SimpleNamespace(effective_user=user, effective_message=message, message=message,
                            callback_query=query)
 

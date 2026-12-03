@@ -40,7 +40,7 @@ def test_invite_to_own_household_and_single_use():
     run(bot.start_cmd(make_update(gf, "/start"), ctx))
     assert db.user(2)["household_id"] == db.user(1)["household_id"]
     assert db.user(2)["is_admin"] == 0
-    ctx.bot.send_message.assert_awaited_with(1, "👋 Аня тепер у домі.")
+    assert ctx.bot.send_message.call_args.args == (1, "👋 Аня тепер у домі.")
 
     other = make_update(make_user(3, "Петро"), "/start")
     run(bot.start_cmd(other, make_context(args=[code])))
@@ -101,3 +101,15 @@ def test_migration_drops_v1_tables(tmp_path):
     assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 2
     d.conn.close()
     assert DB(str(path)).conn.execute("PRAGMA user_version").fetchone()[0] == 2
+
+
+def test_member_ids_join_owner_household_and_names_follow_telegram():
+    run(bot.start_cmd(make_update(OWNER), make_context()))
+    upd = make_update(make_user(7, "Оля"), "/start")
+    run(bot.start_cmd(upd, make_context()))
+    assert db.user(7)["household_id"] == db.user(1)["household_id"]
+    assert db.user(7)["is_admin"] == 0
+    assert "Привіт, Оля" in last_reply(upd).args[0]
+
+    run(bot.menu_cmd(make_update(make_user(7, "Olia")), make_context()))
+    assert db.user(7)["name"] == "Olia"
