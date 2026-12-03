@@ -2,7 +2,7 @@ import sqlite3
 
 import bot
 from common import BTN_HOME, BTN_WATER, MAIN_MENU, db, set_state
-from db import DB
+from db import DB, SCHEMA_VERSION
 from fakes import last_reply, make_context, make_update, make_user, run
 
 
@@ -98,9 +98,9 @@ def test_migration_drops_v1_tables(tmp_path):
     cols = [r["name"] for r in d.conn.execute("PRAGMA table_info(meters)")]
     assert "household_id" in cols
     assert d.conn.execute("SELECT COUNT(*) FROM meters").fetchone()[0] == 0
-    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert d.conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     d.conn.close()
-    assert DB(str(path)).conn.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert DB(str(path)).conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
 
 
 def test_member_ids_join_owner_household_and_names_follow_telegram():
@@ -113,3 +113,122 @@ def test_member_ids_join_owner_household_and_names_follow_telegram():
 
     run(bot.menu_cmd(make_update(make_user(7, "Olia")), make_context()))
     assert db.user(7)["name"] == "Olia"
+
+
+# --- admin: allowlist management ---
+def markup_data(update):
+    markup = last_reply(update).kwargs.get("reply_markup")
+    return [b.callback_data for row in markup.inline_keyboard for b in row] if markup else []
+
+
+def press(user, data, ctx=None):
+    upd = make_update(user, data=data)
+    run(bot.on_callback(upd, ctx or make_context()))
+    return upd
+
+
+def test_admin_adds_user_by_id():
+    owner_hid = db.user(1)["household_id"]
+    ctx = make_context()
+    press(OWNER, "adm:add", ctx)
+    assert ctx.user_data["state"]["name"] == "adm_add"
+
+    bad = make_update(OWNER, "не число")
+    run(bot.on_text(bad, ctx))
+    assert "Не схоже на ID" in last_reply(bad).args[0]
+    assert ctx.user_data["state"]["name"] == "adm_add"
+
+    upd = make_update(OWNER, "555 Марта")
+    run(bot.on_text(upd, ctx))
+    assert "state" not in ctx.user_data
+    assert f"adm:to:555:{owner_hid}" in markup_data(upd) and "adm:to:555:new" in markup_data(upd)
+
+    done = press(OWNER, f"adm:to:555:{owner_hid}", ctx)
+    assert "додано" in done.callback_query.edit_message_text.call_args.args[0]
+    assert db.user(555)["household_id"] == owner_hid and db.user(555)["name"] == "Марта"
+    assert ctx.bot.send_message.call_args_list[0].args[0] == 555
+
+    # name follows Telegram on first contact
+    run(bot.start_cmd(make_update(make_user(555, "Marta")), make_context()))
+    assert db.user(555)["name"] == "Marta"
+
+
+def test_non_admin_cannot_manage_users():
+    anya = make_user(2, "Аня")
+    ctx = make_context()
+    press(anya, "adm:add", ctx)
+    assert "state" not in ctx.user_data
+    press(anya, "adm:to:556:new", ctx)
+    assert db.user(556) is None
+    upd = press(anya, "adm:list", ctx)
+    upd.message.reply_text.assert_not_awaited()
+
+
+def test_stranger_knock_notifies_admin_once_and_can_be_added():
+    stranger = make_user(600, "Гість")
+    ctx = make_context()
+    run(bot.on_text(make_update(stranger, "привіт"), ctx))
+    run(bot.start_cmd(make_update(stranger, "/start"), ctx))
+    assert ctx.bot.send_message.await_count == 1
+    call = ctx.bot.send_message.call_args
+    assert call.args[0] == 1 and "ID 600" in call.args[1]
+    assert call.kwargs["reply_markup"].inline_keyboard[0][0].callback_data == "adm:pick:600"
+
+    upd = press(OWNER, "adm:pick:600")
+    assert "Гість" in last_reply(upd).args[0]
+    press(OWNER, "adm:to:600:new")
+    hid = db.user(600)["household_id"]
+    assert db.household(hid)["name"] == "Дім Гість"
+    assert [m["tg_id"] for m in db.members(hid)] == [600]
+
+
+def test_admin_lists_and_removes_users():
+    owner_hid = db.user(1)["household_id"]
+    upd = press(OWNER, "adm:list")
+    text, data = last_reply(upd).args[0], markup_data(upd)
+    assert "Марта" in text or "Marta" in text
+    assert "adm:del:555" in data and "adm:del:600" in data and "adm:del:1" not in data
+
+    # admin and MEMBER_IDS can't be removed
+    assert "Адміна" in last_reply(press(OWNER, "adm:del:1")).args[0]
+    assert "MEMBER_IDS" in last_reply(press(OWNER, "adm:del:7")).args[0]
+    press(OWNER, "adm:delok:7")
+    assert db.user(7) is not None
+
+    # member of a shared household: household stays
+    upd = press(OWNER, "adm:del:555")
+    assert "adm:delok:555" in markup_data(upd) and "⚠️" not in last_reply(upd).args[0]
+    press(OWNER, "adm:delok:555")
+    assert db.user(555) is None and db.household(owner_hid) is not None
+
+    # sole member: the household goes too
+    hid = db.user(600)["household_id"]
+    db.add_invite("left-by-600", hid, 600, "2099-01-01T00:00:00")
+    upd = press(OWNER, "adm:del:600")
+    assert "⚠️" in last_reply(upd).args[0]
+    done = press(OWNER, "adm:delok:600")
+    assert "видалено" in done.callback_query.edit_message_text.call_args.args[0]
+    assert db.user(600) is None and db.household(hid) is None
+    assert db.invite("left-by-600") is None
+
+    denied = make_update(make_user(555, "Marta"), "привіт")
+    run(bot.on_text(denied, make_context()))
+    assert "Немає доступу" in last_reply(denied).args[0]
+
+
+def test_admin_adds_user_by_forwarded_message():
+    from types import SimpleNamespace
+    ctx = make_context()
+    press(OWNER, "adm:add", ctx)
+    hidden = make_update(OWNER, "привіт")
+    hidden.message.forward_origin = SimpleNamespace(sender_user_name="Хтось")
+    run(bot.on_text(hidden, ctx))
+    assert "приховує" in last_reply(hidden).args[0]
+
+    fwd = make_update(OWNER, "привіт")
+    fwd.message.forward_origin = SimpleNamespace(sender_user=make_user(557, "Ігор"))
+    run(bot.on_text(fwd, ctx))
+    assert "Куди додати Ігор (ID 557)" in last_reply(fwd).args[0]
+    press(OWNER, "adm:to:557:new", ctx)
+    assert db.user(557)["name"] == "Ігор"
+    db.delete_user(557)
